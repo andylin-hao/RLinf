@@ -96,9 +96,32 @@ class DeviceLockManager(Manager):
     def __init__(self):
         """Initialize the lock manager."""
         cluster = Cluster()
-        self._device_locks = [
-            WorkerDeviceLock() for _ in range(cluster.num_accelerators)
-        ]
+        self._device_locks: dict[int, WorkerDeviceLock] = {
+            accel_id: WorkerDeviceLock() for accel_id in range(cluster.num_accelerators)
+        }
+
+    def _get_lock(self, accel_id: int) -> WorkerDeviceLock:
+        if accel_id < 0:
+            raise ValueError(f"Accelerator ID must be non-negative, got {accel_id}.")
+        lock = self._device_locks.get(accel_id)
+        if lock is None:
+            lock = WorkerDeviceLock()
+            self._device_locks[accel_id] = lock
+        return lock
+
+    @staticmethod
+    def _is_same_or_child_address(owner: WorkerAddress, target: WorkerAddress) -> bool:
+        return (
+            owner.root_group_name == target.root_group_name
+            and len(owner.rank_path) >= len(target.rank_path)
+            and owner.rank_path[: len(target.rank_path)] == target.rank_path
+        )
+
+    async def ensure_num_accelerators(self, num_accelerators: int) -> None:
+        """Ensure locks exist for accelerator IDs ``0 .. num_accelerators - 1``."""
+        for accel_id in range(max(0, int(num_accelerators))):
+            if accel_id not in self._device_locks:
+                self._device_locks[accel_id] = WorkerDeviceLock()
 
     async def acquire_devices(
         self, worker_address: WorkerAddress, accel_ids: list[int]
@@ -111,7 +134,7 @@ class DeviceLockManager(Manager):
         """
         await asyncio.gather(
             *(
-                self._device_locks[accel_id].acquire(worker_address)
+                self._get_lock(accel_id).acquire(worker_address)
                 for accel_id in accel_ids
             )
         )
@@ -127,10 +150,24 @@ class DeviceLockManager(Manager):
         """
         await asyncio.gather(
             *(
-                self._device_locks[accel_id].release(worker_address)
+                self._get_lock(accel_id).release(worker_address)
                 for accel_id in accel_ids
             )
         )
+
+    async def release_worker(self, worker_address: WorkerAddress) -> int:
+        """Release all device locks currently held by ``worker_address`` (or its child workers)."""
+        released = 0
+        for lock in list(self._device_locks.values()):
+            owner = lock._worker_address
+            if (
+                lock._locked
+                and owner is not None
+                and self._is_same_or_child_address(owner, worker_address)
+            ):
+                await lock.release(owner)
+                released += 1
+        return released
 
 
 class PortLockManager(Manager):
@@ -168,6 +205,26 @@ class PortLockManager(Manager):
                 return False
             self._port_locks[key] = worker_name
             return True
+
+    def release_worker(self, worker_name: str) -> int:
+        """Immediately release all port locks held by ``worker_name`` (or its child workers).
+
+        Args:
+            worker_name (str): The worker name whose port locks should be released.
+
+        Returns:
+            int: Number of port locks released.
+        """
+        child_prefix = f"{worker_name}:"
+        with self._lock:
+            keys_to_remove = [
+                key
+                for key, owner in self._port_locks.items()
+                if owner == worker_name or owner.startswith(child_prefix)
+            ]
+            for key in keys_to_remove:
+                self._port_locks.pop(key, None)
+            return len(keys_to_remove)
 
     def _release_daemon(self):
         """Daemon thread to periodically clean up released ports when it finds a worker is no longer alive."""

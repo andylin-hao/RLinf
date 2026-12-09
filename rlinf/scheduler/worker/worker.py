@@ -1493,18 +1493,21 @@ class Worker(metaclass=WorkerMeta):
         from ..manager import WorkerInfo
 
         if self._is_ray_actor:
+            master_rank = int(os.environ.get("MASTER_RANK", "0"))
             master_worker_address = (
-                self._worker_address.get_parent_address().get_child_address(0)
+                self._worker_address.get_parent_address().get_child_address(master_rank)
             )
             worker_info: WorkerInfo = None
             count = 0
             while worker_info is None:
                 worker_info = self._manager_proxy.get_worker_info(master_worker_address)
+                if worker_info is not None:
+                    break
                 time.sleep(0.001)
                 count += 1
                 if count % Cluster.TIMEOUT_WARN_TIME == 0:
                     self._logger.warning(
-                        f"Waiting for rank 0 of group {self._worker_address.root_group_name} to be up for {count // 1000} seconds"
+                        f"Waiting for master rank {master_rank} of group {self._worker_address.root_group_name} to be up for {count // 1000} seconds"
                     )
             self._master_address = worker_info.node_ip
             self._master_port = worker_info.node_port
@@ -1709,6 +1712,30 @@ class Worker(metaclass=WorkerMeta):
         self._setup_managers()
         with self._lock:
             return self._collective.create_collective_group(workers)
+
+    def destroy_p2p_collective_group(
+        self, peer_group_name: str, peer_rank: int | list[int]
+    ) -> bool:
+        """Tear down the cached P2P collective group with a removed peer worker.
+
+        Args:
+            peer_group_name (str): Root group name of the peer worker.
+            peer_rank (int | list[int]): Rank or rank path of the peer worker.
+
+        Returns:
+            bool: True if a local collective group existed and was closed.
+
+        """
+        collective = getattr(self, "_collective", None)
+        if collective is None:
+            return False
+        peer_addr = WorkerAddress(peer_group_name, ranks=peer_rank)
+        workers = sorted([self._worker_address, peer_addr], key=lambda x: x.get_name())
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                return collective.destroy_collective_group(workers)
+        return collective.destroy_collective_group(workers)
 
     def _setup_worker_info(self):
         """Get the worker information for local access.

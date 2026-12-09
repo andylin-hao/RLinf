@@ -46,6 +46,7 @@ class WorkerGroup(Generic[WorkerClsType]):
 
         worker: ray.ObjectRef
         rank: int
+        cluster_node_rank: Optional[int] = None
 
     def __init__(self, worker_cls: type[Worker], args, kwargs):
         """Initialize the WorkerGroup with a worker class. Used as a decorator to create a worker group.
@@ -245,6 +246,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         start_rank: int,
         world_size: int,
         master_addr: str,
+        master_rank: int = 0,
     ) -> list["WorkerGroup.WorkerRank"]:
         """Allocate Ray actors for ``placements`` starting at ``start_rank``."""
         sorted_placements = sorted(placements, key=lambda p: p.rank)
@@ -278,6 +280,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                     "GROUP_NAME": self._worker_group_name,
                     "WORKER_NAME": worker_name,
                     "MASTER_ADDR": master_addr,
+                    "MASTER_RANK": str(master_rank),
                     "WORLD_SIZE": str(world_size),
                     "RANK": str(assigned_rank),
                     "NODE_RANK": str(placement.placement_node_rank),
@@ -322,7 +325,11 @@ class WorkerGroup(Generic[WorkerClsType]):
                 )
 
                 allocated.append(
-                    WorkerGroup.WorkerRank(rank=assigned_rank, worker=worker)
+                    WorkerGroup.WorkerRank(
+                        rank=assigned_rank,
+                        worker=worker,
+                        cluster_node_rank=placement.cluster_node_rank,
+                    )
                 )
 
                 node_group = self._cluster.get_node_group(placement.node_group_label)
@@ -343,6 +350,8 @@ class WorkerGroup(Generic[WorkerClsType]):
                     ray.kill(item.worker, no_restart=True)
                 except Exception:
                     pass
+            if allocated:
+                self._cleanup_removed_ranks([item.rank for item in allocated])
             raise
         return allocated
 
@@ -359,19 +368,68 @@ class WorkerGroup(Generic[WorkerClsType]):
         except Exception:
             pass
 
-    def _unregister_ranks_from_worker_manager(self, ranks: list[int]) -> None:
+    def _cleanup_removed_ranks(self, ranks: list[int]) -> None:
+        """Unregister removed workers from scheduler managers and log collection."""
+        if not ranks:
+            return
+        addresses = [
+            WorkerAddress(root_group_name=self._worker_group_name, ranks=rank)
+            for rank in ranks
+        ]
+        worker_names = [addr.get_name() for addr in addresses]
+
+        log_collector = (
+            getattr(self._cluster, "_distributed_log_collector", None)
+            if self._cluster is not None
+            else None
+        )
+        if log_collector is not None and not getattr(
+            self, "_disable_distributed_log", False
+        ):
+            for worker_name in worker_names:
+                try:
+                    log_collector.unregister_worker(worker_name)
+                except Exception:
+                    pass
+
         if not ray.is_initialized():
             return
+
         try:
             from ..manager import WorkerManager
 
             worker_manager = WorkerManager.get_proxy(no_wait=True)
-            for rank in ranks:
-                worker_manager.unregister_worker(
-                    WorkerAddress(root_group_name=self._worker_group_name, ranks=rank)
-                )
+            for addr in addresses:
+                worker_manager.unregister_worker(addr)
         except Exception:
             pass
+
+        try:
+            from ..manager import PortLockManager
+
+            port_lock_manager = PortLockManager.get_proxy(no_wait=True)
+            for worker_name in worker_names:
+                port_lock_manager.release_worker(worker_name)
+        except Exception:
+            pass
+
+        try:
+            from ..manager import DeviceLockManager
+
+            device_lock_manager = DeviceLockManager.get_proxy(no_wait=True)
+            for addr in addresses:
+                device_lock_manager.release_worker(addr)
+        except Exception:
+            pass
+
+    def _refresh_master_addr(self) -> None:
+        """Keep ``self._master_addr`` aligned with the lowest active rank."""
+        if not self._workers:
+            self._master_addr = None
+            return
+        lowest = self._workers[0]
+        if self._cluster is not None and lowest.cluster_node_rank is not None:
+            self._master_addr = self._cluster.get_node_ip(lowest.cluster_node_rank)
 
     def add_workers(
         self,
@@ -401,19 +459,38 @@ class WorkerGroup(Generic[WorkerClsType]):
         placements = placement_strategy.get_placement(self._cluster, self._isolate_gpu)
         assert placements, "placement_strategy produced no placements to add."
 
+        sorted_placements = sorted(placements, key=lambda p: p.rank)
         start_rank = self._next_rank
-        new_world_size = len(self._workers) + len(placements)
-        master_addr = self._master_addr
-        if master_addr is None:
-            master_addr = self._cluster.get_node_ip(placements[0].cluster_node_rank)
-            self._master_addr = master_addr
+        new_world_size = len(self._workers) + len(sorted_placements)
+        prev_master_addr = self._master_addr
+        if self._workers:
+            master_rank = self._workers[0].rank
+            if self._workers[0].cluster_node_rank is not None:
+                master_addr = self._cluster.get_node_ip(
+                    self._workers[0].cluster_node_rank
+                )
+            else:
+                master_addr = self._master_addr or self._cluster.get_node_ip(
+                    sorted_placements[0].cluster_node_rank
+                )
+        else:
+            master_rank = start_rank
+            master_addr = self._cluster.get_node_ip(
+                sorted_placements[0].cluster_node_rank
+            )
+        self._master_addr = master_addr
 
-        allocated = self._allocate_placements(
-            placements,
-            start_rank=start_rank,
-            world_size=new_world_size,
-            master_addr=master_addr,
-        )
+        try:
+            allocated = self._allocate_placements(
+                sorted_placements,
+                start_rank=start_rank,
+                world_size=new_world_size,
+                master_addr=master_addr,
+                master_rank=master_rank,
+            )
+        except BaseException:
+            self._master_addr = prev_master_addr
+            raise
         new_ranks = [item.rank for item in allocated]
         prev_world_size = self._world_size
         prev_group_size = self._group_size
@@ -433,12 +510,13 @@ class WorkerGroup(Generic[WorkerClsType]):
             self._workers = [w for w in self._workers if w.rank not in new_rank_set]
             self._world_size = prev_world_size
             self._group_size = prev_group_size
+            self._master_addr = prev_master_addr
             for item in allocated:
                 try:
                     ray.kill(item.worker, no_restart=True)
                 except Exception:
                     pass
-            self._unregister_ranks_from_worker_manager(new_ranks)
+            self._cleanup_removed_ranks(new_ranks)
             self._sync_worker_manager_world_size()
             raise
 
@@ -480,6 +558,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._workers = [w for w in self._workers if w.rank not in removed_set]
         self._world_size = len(self._workers)
         self._group_size = self._world_size
+        self._refresh_master_addr()
 
         for worker_info in removed_workers:
             if call_close and hasattr(worker_info.worker, "_close"):
@@ -492,7 +571,7 @@ class WorkerGroup(Generic[WorkerClsType]):
             except Exception:
                 pass
 
-        self._unregister_ranks_from_worker_manager(ordered_unique)
+        self._cleanup_removed_ranks(ordered_unique)
         self._sync_worker_manager_world_size()
         return ordered_unique
 
@@ -507,7 +586,8 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._workers.clear()
         self._world_size = 0
         self._group_size = 0
-        self._unregister_ranks_from_worker_manager(removed_ranks)
+        self._master_addr = None
+        self._cleanup_removed_ranks(removed_ranks)
         self._cluster = None
         self._placement_strategy = None
         self._execution_ranks = None
@@ -533,6 +613,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                 start_rank=0,
                 world_size=self._world_size,
                 master_addr=master_addr,
+                master_rank=0,
             )
         )
 

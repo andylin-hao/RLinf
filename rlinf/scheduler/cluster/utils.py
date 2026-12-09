@@ -153,6 +153,7 @@ class DistributedRayLogCollector:
         self._output_files: dict[tuple[str, str], TextIO] = {}
         self._log_file_map: dict[Path, tuple[str, str]] = {}
         self._registered_workers: dict[str, dict[str, Any]] = {}
+        self._pending_cleanup: list[tuple[str, list[Path]]] = []
         self._registry_lock = threading.Lock()
         self._started = False
 
@@ -170,6 +171,7 @@ class DistributedRayLogCollector:
         state["_output_files"] = {}
         state["_file_offsets"] = {}
         state["_log_file_map"] = {}
+        state["_pending_cleanup"] = []
         state["_started"] = False
         return state
 
@@ -182,6 +184,7 @@ class DistributedRayLogCollector:
         self._output_files = {}
         self._file_offsets = {}
         self._log_file_map = {}
+        self._pending_cleanup = []
         self._started = False
 
     @staticmethod
@@ -249,6 +252,7 @@ class DistributedRayLogCollector:
         self._stop_event.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=join_timeout_s)
+        self._apply_pending_cleanup()
         logs_dir = self._get_ray_logs_dir()
         if logs_dir is not None:
             self._drain_remaining(logs_dir)
@@ -274,6 +278,7 @@ class DistributedRayLogCollector:
             new_file_offset_from_start (bool): If True, start reading new files
                 from offset 0; if False, start from the current end of file.
         """
+        self._apply_pending_cleanup()
         self._resolve_registered_workers(logs_dir)
         with self._registry_lock:
             bound_files = list(self._log_file_map.items())
@@ -299,6 +304,7 @@ class DistributedRayLogCollector:
             except OSError:
                 # If a file disappears between listing and opening, skip it.
                 continue
+        self._apply_pending_cleanup()
 
     def _get_output_handle(self, worker_name: str, rank: str) -> TextIO:
         key = (worker_name, rank)
@@ -360,6 +366,41 @@ class DistributedRayLogCollector:
                 "worker_id": None,
                 "resolved": False,
             }
+
+    def _apply_pending_cleanup(self) -> None:
+        """Close output handles and drop offsets for unregistered workers."""
+        with self._registry_lock:
+            if not self._pending_cleanup:
+                return
+            pending = self._pending_cleanup
+            self._pending_cleanup = []
+        for worker_name, removed_paths in pending:
+            for log_file in removed_paths:
+                self._file_offsets.pop(log_file, None)
+            for key in [k for k in list(self._output_files) if k[0] == worker_name]:
+                handle = self._output_files.pop(key, None)
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except Exception:
+                        pass
+
+    def unregister_worker(self, worker_name: str) -> bool:
+        """Unregister a removed worker and release its log bindings and file handles."""
+        with self._registry_lock:
+            removed_meta = self._registered_workers.pop(worker_name, None)
+            removed_paths = [
+                log_file
+                for log_file, (mapped_worker, _) in list(self._log_file_map.items())
+                if mapped_worker == worker_name
+            ]
+            for log_file in removed_paths:
+                self._log_file_map.pop(log_file, None)
+            existed = removed_meta is not None or bool(removed_paths)
+            self._pending_cleanup.append((worker_name, removed_paths))
+        if self._thread is None or not self._thread.is_alive():
+            self._apply_pending_cleanup()
+        return existed
 
     def _resolve_registered_workers(self, logs_dir: Path) -> None:
         from ray.util.state import list_actors
@@ -429,6 +470,8 @@ class DistributedRayLogCollector:
                     )
             files = list(files_set)
             with self._registry_lock:
+                if self._registered_workers.get(meta["worker_name"]) is not meta:
+                    continue
                 for file in files:
                     if file in self._log_file_map:
                         continue

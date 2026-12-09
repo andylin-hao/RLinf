@@ -15,6 +15,7 @@
 import importlib
 import os
 import sys
+import uuid
 import warnings
 from dataclasses import asdict, dataclass, field
 from typing import ClassVar, Optional
@@ -503,9 +504,13 @@ class NodeProbe:
     ) -> list[NodeInfo]:
         """Probe any alive Ray nodes not yet tracked in ``existing_nodes``.
 
-        Existing nodes keep their ``node_rank`` untouched; newly discovered
-        nodes are assigned sequential ranks starting at ``len(existing_nodes)``
-        (sorted deterministically by ``(accelerator_type, node_ip)``).
+        Existing nodes keep their ``node_rank`` untouched. If every newly
+        discovered node specifies a valid, unique ``RLINF_NODE_RANK`` covering
+        ``range(len(existing_nodes), len(existing_nodes) + len(new_nodes))``,
+        those explicit ranks are preserved; otherwise newly discovered nodes
+        are sorted deterministically by ``(accelerator_type, node_ip)`` and
+        assigned sequential ranks starting at ``len(existing_nodes)``. Node
+        labels are computed after final ranks are assigned.
         """
         from .cluster import Cluster
 
@@ -527,21 +532,21 @@ class NodeProbe:
             dict.fromkeys(policy.__module__ for policy in Hardware.policy_registry)
         )
         probes: list[ray.actor.ActorHandle] = []
-        for idx, node_info in enumerate(new_raw_nodes):
+        probe_suffix = uuid.uuid4().hex[:8]
+        for node_info in new_raw_nodes:
             node_ray_id = node_info["NodeID"]
-            fallback_rank = len(existing_nodes) + idx
             probe = _RemoteNodeProbe.options(
                 scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
                     node_id=node_ray_id, soft=False
                 ),
-                name=f"NodeProbe_{node_ray_id}",
+                name=f"NodeProbe_{node_ray_id}_{probe_suffix}",
             ).remote(
                 node_info,
                 total_nodes,
                 cluster_cfg,
                 sys.executable,
                 hardware_policy_modules,
-                fallback_rank,
+                allow_unset_node_rank=True,
             )
             probes.append(probe)
 
@@ -555,11 +560,23 @@ class NodeProbe:
                     ray.kill(probe, no_restart=True)
                 except Exception:
                     pass
-        probed_nodes.sort(key=lambda n: (n.accelerator_type, n.node_ip))
-        next_rank = len(existing_nodes)
-        for node in probed_nodes:
-            node.node_rank = next_rank
-            next_rank += 1
+
+        expected_ranks = list(
+            range(len(existing_nodes), len(existing_nodes) + len(probed_nodes))
+        )
+        if (
+            all(node.node_rank != -1 for node in probed_nodes)
+            and sorted(node.node_rank for node in probed_nodes) == expected_ranks
+        ):
+            probed_nodes.sort(key=lambda n: n.node_rank)
+        else:
+            probed_nodes.sort(key=lambda n: (n.accelerator_type, n.node_ip))
+            for offset, node in enumerate(probed_nodes):
+                node.node_rank = len(existing_nodes) + offset
+
+        if cluster_cfg is not None and cluster_cfg.node_groups is not None:
+            for node in probed_nodes:
+                node.node_labels = cluster_cfg.get_node_labels_by_rank(node.node_rank)
 
         # Propagate head-node modified env vars to newly joined nodes, matching
         # _configure_node_envs().
@@ -595,6 +612,7 @@ class _RemoteNodeProbe:
         head_python_interpreter: str,
         hardware_policy_modules: list[str],
         fallback_node_rank: Optional[int] = None,
+        allow_unset_node_rank: bool = False,
     ):
         from .cluster import Cluster, ClusterEnvVar
 
@@ -613,10 +631,12 @@ class _RemoteNodeProbe:
         # Node label
         node_labels = []
         if cluster_cfg is not None and cluster_cfg.node_groups is not None:
-            assert node_rank != -1, (
-                f"{Cluster.get_full_env_var_name(ClusterEnvVar.NODE_RANK)} must be set when there are more than one nodes are connected in Ray and cluster's nodes configuration is provided."
-            )
-            node_labels = cluster_cfg.get_node_labels_by_rank(node_rank)
+            if not allow_unset_node_rank:
+                assert node_rank != -1, (
+                    f"{Cluster.get_full_env_var_name(ClusterEnvVar.NODE_RANK)} must be set when there are more than one nodes are connected in Ray and cluster's nodes configuration is provided."
+                )
+            if node_rank != -1:
+                node_labels = cluster_cfg.get_node_labels_by_rank(node_rank)
 
         # Import the same registered policies on each node without coupling the
         # scheduler to extension packages such as rlinf.robotics.

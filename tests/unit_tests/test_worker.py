@@ -349,6 +349,34 @@ class TestDynamicWorkerGroupScaling:
         finally:
             group._close()
 
+    def test_remove_rank_zero_then_add_workers_real_ray(self, cluster: Cluster):
+        """Removing rank 0 and subsequently adding workers must not deadlock on master lookup."""
+        from rlinf.scheduler.manager import WorkerManager
+
+        group_name = f"dyn_rank0_{uuid.uuid4().hex[:8]}"
+        group = DistributedTestWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name=group_name,
+        )
+        try:
+            assert group.active_ranks == [0, 1]
+            removed = group.remove_workers([0])
+            assert removed == [0]
+            assert group.active_ranks == [1]
+
+            wm = WorkerManager.get_proxy()
+            assert wm.get_group_ranks(group_name) == [1]
+
+            # Must resolve master against active rank 1 rather than dead rank 0
+            added = group.add_workers(NodePlacementStrategy([0]))
+            assert added == [2]
+            assert group.active_ranks == [1, 2]
+            assert sorted(group.sum_with_rank(10).wait()) == [11, 12]
+            assert wm.get_group_ranks(group_name) == [1, 2]
+        finally:
+            group._close()
+
     def test_execute_on_fail_fast_false_surfaces_exception(self, cluster: Cluster):
         group_name = f"dyn_failfast_{uuid.uuid4().hex[:8]}"
         group = FlakyScaleTestWorker.create_group().launch(
@@ -437,6 +465,10 @@ class TestDynamicWorkerGroupScaling:
                 ([n.node_rank for n in nodes], len(groups))
             )
         )
+        ensured_accels = []
+        fake_cluster._device_lock_manager = SimpleNamespace(
+            ensure_num_accelerators=lambda n: ensured_accels.append(n)
+        )
         fake_cluster._set_scheduler_env_vars = lambda: None
 
         with mock.patch.object(
@@ -450,6 +482,124 @@ class TestDynamicWorkerGroupScaling:
         assert fake_cluster.get_node_group("cluster").node_ranks == [0, 1]
         assert fake_cluster.get_node_group("node").node_ranks == [0, 1]
         assert updated_calls == [([0, 1], 2)]
+        assert ensured_accels == [0]
+
+    def test_cluster_refresh_nodes_creates_new_custom_node_group(self):
+        from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo, NodeProbe
+
+        node0 = NodeInfo(
+            node_rank=0,
+            ray_id="ray-node-0",
+            node_ip="10.0.0.1",
+            num_cpus=16,
+            python_interpreter_path=sys.executable,
+            hardware_resources=[],
+            node_labels=[],
+            default_env_vars={},
+            env_vars={},
+        )
+        node1 = NodeInfo(
+            node_rank=1,
+            ray_id="ray-node-1",
+            node_ip="10.0.0.2",
+            num_cpus=16,
+            python_interpreter_path=sys.executable,
+            hardware_resources=[],
+            node_labels=["elastic_rollout"],
+            default_env_vars={},
+            env_vars={},
+        )
+        ng_cfg = SimpleNamespace(
+            label="elastic_rollout",
+            node_ranks=[1],
+            hardware_type=None,
+            env_configs=None,
+            ignore_hardware=True,
+        )
+        fake_cluster = object.__new__(Cluster)
+        fake_cluster._nodes = [node0]
+        fake_cluster._num_nodes = 1
+        fake_cluster._cluster_cfg = SimpleNamespace(node_groups=[ng_cfg])
+        fake_cluster._logger = logging.getLogger("test.cluster.refresh.custom")
+        fake_cluster._node_groups = [
+            NodeGroupInfo(
+                label=NodeGroupInfo.DEFAULT_GROUP_LABEL,
+                nodes=fake_cluster._nodes,
+            ),
+            NodeGroupInfo(
+                label=NodeGroupInfo.NODE_PLACEMENT_GROUP_LABEL,
+                nodes=[node0],
+                ignore_hardware=True,
+            ),
+        ]
+        fake_cluster._node_manager = SimpleNamespace(
+            update_nodes=lambda *_args, **_kwargs: None
+        )
+        fake_cluster._set_scheduler_env_vars = lambda: None
+
+        with mock.patch.object(
+            NodeProbe, "probe_additional_nodes", return_value=[node1]
+        ):
+            fake_cluster.refresh_nodes()
+
+        created_ng = fake_cluster.get_node_group("elastic_rollout")
+        assert created_ng is not None
+        assert created_ng.node_ranks == [1]
+
+    def test_collective_manager_unregister_and_destroy_group(self):
+        from rlinf.scheduler.collective.collective import Collective
+        from rlinf.scheduler.manager.coll_manager import (
+            CollectiveGroupInfo,
+            CollectiveManager,
+        )
+        from rlinf.scheduler.manager.worker_manager import WorkerInfo
+
+        cm = CollectiveManager()
+        w0 = WorkerInfo(
+            address=WorkerAddress("actor", 0),
+            rank=0,
+            group_world_size=1,
+            cluster_node_rank=0,
+            accelerator_type=AcceleratorType.NO_ACCEL,
+            accelerator_model="cpu",
+            accelerator_rank=0,
+            node_ip="127.0.0.1",
+            node_port=0,
+            available_accelerators=[],
+            hardware_infos=[],
+        )
+        w1 = WorkerInfo(
+            address=WorkerAddress("rollout", [2, 0]),
+            rank=0,
+            group_world_size=1,
+            cluster_node_rank=0,
+            accelerator_type=AcceleratorType.NO_ACCEL,
+            accelerator_model="cpu",
+            accelerator_rank=0,
+            node_ip="127.0.0.1",
+            node_port=0,
+            available_accelerators=[],
+            hardware_infos=[],
+        )
+        group_name = "cg-actor:0-rollout:2:0"
+        cm.register_collective_group(
+            CollectiveGroupInfo(
+                group_name=group_name, workers=[w0, w1], master_addr="127.0.0.1"
+            )
+        )
+        assert cm.get_collective_group(group_name) is not None
+
+        closed = []
+        fake_coll = object.__new__(Collective)
+        fake_coll._coll_manager = cm
+        fake_coll._name_group_map = {
+            group_name: SimpleNamespace(close=lambda: closed.append(group_name))
+        }
+        assert fake_coll.destroy_collective_group([w0.address, w1.address]) is True
+        assert closed == [group_name]
+        assert group_name not in fake_coll._name_group_map
+        assert cm.get_collective_group(group_name) is None
+        assert fake_coll.destroy_collective_group([w0.address, w1.address]) is False
 
     def test_worker_manager_and_node_manager_dynamic_updates(self):
         from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
@@ -521,6 +671,136 @@ class TestDynamicWorkerGroupScaling:
         nodes, groups, _ = nm.get_nodes()
         assert len(nodes) == 2
         assert groups[0].node_ranks == [0, 1]
+
+    def test_worker_setup_master_respects_master_rank_env(self, monkeypatch):
+        from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
+
+        wm = WorkerManager()
+        wm.register_worker(
+            WorkerAddress("rollout_m", 1),
+            WorkerInfo(
+                address=WorkerAddress("rollout_m", 1),
+                rank=1,
+                group_world_size=1,
+                cluster_node_rank=0,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                accelerator_model="cpu",
+                accelerator_rank=0,
+                node_ip="10.0.0.9",
+                node_port=29511,
+                available_accelerators=[],
+                hardware_infos=[],
+            ),
+        )
+        fake_worker = object.__new__(Worker)
+        fake_worker._is_ray_actor = True
+        fake_worker._worker_address = WorkerAddress("rollout_m", 2)
+        fake_worker._manager_proxy = wm
+        fake_worker._logger = logging.getLogger("test.master.rank")
+
+        monkeypatch.setenv("MASTER_RANK", "1")
+        monkeypatch.delenv("MASTER_ADDR", raising=False)
+        monkeypatch.delenv("MASTER_PORT", raising=False)
+
+        fake_worker._setup_master_address_and_port()
+        assert fake_worker._master_address == "10.0.0.9"
+        assert fake_worker._master_port == 29511
+        assert os.environ["MASTER_ADDR"] == "10.0.0.9"
+        assert os.environ["MASTER_PORT"] == "29511"
+
+    def test_device_lock_manager_dynamic_growth_and_release_worker(self):
+        import asyncio
+
+        from rlinf.scheduler.manager.lock_manager import (
+            DeviceLockManager,
+            WorkerDeviceLock,
+        )
+
+        mgr = object.__new__(DeviceLockManager)
+        mgr._device_locks = {0: WorkerDeviceLock(), 1: WorkerDeviceLock()}
+
+        w0 = WorkerAddress("rollout", 0)
+        w0_child = WorkerAddress("rollout", [0, 1])
+        w1 = WorkerAddress("rollout", 1)
+
+        async def _run():
+            # Grow locks for newly joined nodes and also support lazy creation
+            await mgr.ensure_num_accelerators(4)
+            assert set(mgr._device_locks.keys()) == {0, 1, 2, 3}
+
+            await mgr.acquire_devices(w0, [2])
+            await mgr.acquire_devices(w0_child, [5])
+            await mgr.acquire_devices(w1, [3])
+
+            # Releasing w0 frees both w0 and its child w0_child, leaving w1 intact
+            released = await mgr.release_worker(w0)
+            assert released == 2
+            assert not mgr._device_locks[2]._locked
+            assert not mgr._device_locks[5]._locked
+            assert mgr._device_locks[3]._locked
+            assert mgr._device_locks[3]._worker_address == w1
+
+            # Another worker can now acquire the freed devices without blocking
+            await mgr.acquire_devices(w1, [2, 5])
+            await mgr.release_devices(w1, [2, 3, 5])
+
+        asyncio.run(_run())
+
+    def test_port_lock_manager_release_worker(self):
+        import threading
+
+        from rlinf.scheduler.manager.lock_manager import PortLockManager
+
+        mgr = object.__new__(PortLockManager)
+        mgr._port_locks = {}
+        mgr._lock = threading.Lock()
+
+        assert mgr.acquire(0, "rollout:0", 20000) is True
+        assert mgr.acquire(0, "rollout:0:1", 20001) is True
+        assert mgr.acquire(0, "rollout:1", 20002) is True
+        assert mgr.acquire(0, "rollout:01", 20003) is True
+
+        # Releasing rollout:0 frees rollout:0 and its child rollout:0:1 only
+        assert mgr.release_worker("rollout:0") == 2
+        assert mgr.acquire(0, "rollout:2", 20000) is True
+        assert mgr.acquire(0, "rollout:2", 20001) is True
+        assert mgr.acquire(0, "rollout:2", 20002) is False
+        assert mgr.acquire(0, "rollout:2", 20003) is False
+
+    def test_distributed_log_collector_unregister_worker(self, tmp_path):
+        from pathlib import Path
+
+        from rlinf.scheduler.cluster.utils import DistributedRayLogCollector
+
+        collector = DistributedRayLogCollector(
+            logger=logging.getLogger("test.log.collector"),
+            output_dir=tmp_path,
+        )
+        collector.register_worker("rollout:0", rank=0)
+        collector.register_worker("rollout:1", rank=1)
+
+        log0 = Path(tmp_path) / "worker-a-0.out"
+        log1 = Path(tmp_path) / "worker-b-1.out"
+        collector._log_file_map[log0] = ("rollout:0", "0")
+        collector._log_file_map[log1] = ("rollout:1", "1")
+        collector._file_offsets[log0] = 10
+        collector._file_offsets[log1] = 20
+        handle0 = collector._get_output_handle("rollout:0", "0")
+        handle1 = collector._get_output_handle("rollout:1", "1")
+
+        assert collector.unregister_worker("rollout:0") is True
+        assert collector.unregister_worker("rollout:0") is False
+        assert "rollout:0" not in collector._registered_workers
+        assert log0 not in collector._log_file_map
+        assert log0 not in collector._file_offsets
+        assert ("rollout:0", "0") not in collector._output_files
+        assert handle0.closed is True
+
+        # Other worker remains registered and open
+        assert "rollout:1" in collector._registered_workers
+        assert log1 in collector._log_file_map
+        assert handle1.closed is False
+        handle1.close()
 
 
 class TestLoadUserExtensions:

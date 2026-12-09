@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import logging
 import os
 import re
@@ -662,6 +663,29 @@ class Cluster:
                         ):
                             node_group.nodes.append(node)
 
+        # Create any configured custom node groups that had no matching nodes at
+        # initial cluster startup (e.g., node groups reserved for late-joining
+        # elastic nodes).
+        if self._cluster_cfg is not None and self._cluster_cfg.node_groups is not None:
+            existing_labels = {ng.label for ng in self._node_groups}
+            for ng_cfg in self._cluster_cfg.node_groups:
+                if ng_cfg.label in existing_labels:
+                    continue
+                matched_nodes = [
+                    node for node in self._nodes if node.node_rank in ng_cfg.node_ranks
+                ]
+                if matched_nodes:
+                    self._node_groups.append(
+                        NodeGroupInfo(
+                            label=ng_cfg.label,
+                            nodes=matched_nodes,
+                            hardware_type=ng_cfg.hardware_type,
+                            env_configs=ng_cfg.env_configs,
+                            ignore_hardware=ng_cfg.ignore_hardware,
+                        )
+                    )
+                    existing_labels.add(ng_cfg.label)
+
         if hasattr(self, "_node_manager") and self._node_manager is not None:
             if hasattr(self._node_manager, "update_nodes"):
                 update_fn = self._node_manager.update_nodes
@@ -673,6 +697,21 @@ class Cluster:
                     )
                 else:
                     update_fn(self._nodes, self._node_groups, self._cluster_cfg)
+
+        if (
+            hasattr(self, "_device_lock_manager")
+            and self._device_lock_manager is not None
+        ):
+            ensure_fn = getattr(
+                self._device_lock_manager, "ensure_num_accelerators", None
+            )
+            if ensure_fn is not None:
+                if hasattr(ensure_fn, "remote"):
+                    ray.get(ensure_fn.remote(self.num_accelerators))
+                else:
+                    result = ensure_fn(self.num_accelerators)
+                    if asyncio.iscoroutine(result):
+                        asyncio.run(result)
 
         self._logger.info(
             f"{Cluster.SYS_NAME} discovered {len(new_nodes)} new node(s); "

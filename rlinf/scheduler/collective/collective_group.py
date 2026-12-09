@@ -162,6 +162,11 @@ class CollectiveWorkQueue:
             self._work_done = False
             self._work_queue.put((work, comm_id, event))
 
+    def close(self) -> None:
+        """Signal the background work queue thread to exit and release its stream."""
+        with self._lock:
+            self._work_queue.put((None, -1, None))
+
     def _run_queue(self):
         while True:
             self._lock.acquire()
@@ -175,6 +180,12 @@ class CollectiveWorkQueue:
                 work, comm_id, event = self._work_queue.get()
             if not lock_has_released:
                 self._lock.release()
+
+            if work is None:
+                self._work_done = True
+                self._accel_stream = None
+                self._stream_ctx = nullcontext()
+                return
 
             # Create CUDA stream if CUDA is initialized and not created yet
             if (
@@ -290,6 +301,24 @@ class CollectiveGroup:
             "send": None,
             "recv": None,
         }
+
+    def close(self) -> None:
+        """Stop background work queues and destroy underlying process groups."""
+        for queue in (
+            *self._send_work_queues,
+            *self._recv_work_queues,
+            *self.collective_work_queues,
+        ):
+            queue.close()
+        for sub_group in self._ipc_sub_groups.values():
+            sub_group.close()
+        self._ipc_sub_groups.clear()
+        for sub_group, _ in self._diff_dev_broadcast_sub_groups.values():
+            sub_group.close()
+        self._diff_dev_broadcast_sub_groups.clear()
+        if self._mc_group is not None:
+            self._mc_group.close()
+            self._mc_group = None
 
     def _run_guarded(
         self,

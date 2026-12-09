@@ -149,6 +149,34 @@ class MultiChannelProcessGroup:
         """Check if the MultiChannelProcessGroup is initialized."""
         return self._is_initialized
 
+    def close(self) -> None:
+        """Abort and destroy all underlying process groups to free communicator resources."""
+        seen: set[int] = set()
+        pg_lists = (
+            self._send_accel_ccl_process_groups,
+            self._recv_accel_ccl_process_groups,
+            self._send_gloo_process_groups,
+            self._recv_gloo_process_groups,
+            self._collective_accel_ccl_process_groups,
+            self._collective_gloo_process_groups,
+        )
+        for pg_list in pg_lists:
+            for idx, pg in enumerate(pg_list):
+                pg_list[idx] = None
+                if pg is None or id(pg) in seen:
+                    continue
+                seen.add(id(pg))
+                try:
+                    if hasattr(pg, "_shutdown"):
+                        pg._shutdown()
+                except Exception:
+                    pass
+                try:
+                    dist.destroy_process_group(pg)
+                except Exception:
+                    pass
+        self._is_initialized = False
+
     def init(
         self,
         init_method: Optional[str] = None,

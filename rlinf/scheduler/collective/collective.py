@@ -64,6 +64,32 @@ class Collective:
         )
         return self._name_group_map[group_name]
 
+    def destroy_collective_group(
+        self, worker_addresses: list[WorkerAddress], group_name: Optional[str] = None
+    ) -> bool:
+        """Tear down and remove a local collective group and its manager metadata.
+
+        Args:
+            worker_addresses (List[WorkerAddress]): Workers belonging to the group.
+            group_name (str, optional): Explicit group name. Derived from
+                ``worker_addresses`` if omitted.
+
+        Returns:
+            bool: True if a local collective group was found and closed.
+
+        """
+        if group_name is None:
+            group_name = self._get_group_name(worker_addresses)
+        group = self._name_group_map.pop(group_name, None)
+        if group is None:
+            return False
+        group.close()
+        try:
+            self._coll_manager.unregister_collective_group(group_name)
+        except Exception:
+            pass
+        return True
+
     def _get_group_name(self, workers: list[WorkerAddress]):
         return "cg-" + "-".join([worker.get_name() for worker in workers])
 

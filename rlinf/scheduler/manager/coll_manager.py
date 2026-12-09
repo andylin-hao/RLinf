@@ -138,3 +138,15 @@ class CollectiveManager(Manager):
             self._name_info_map[group_name].master_port = None
         else:
             raise ValueError(f"Collective group {group_name} does not exist.")
+
+    def unregister_collective_group(self, group_name: str) -> bool:
+        """Remove collective group metadata for a torn-down group.
+
+        Args:
+            group_name (str): The name of the collective group to remove.
+
+        Returns:
+            bool: True if a group entry was removed, False otherwise.
+
+        """
+        return self._name_info_map.pop(group_name, None) is not None
