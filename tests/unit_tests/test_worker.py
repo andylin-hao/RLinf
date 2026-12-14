@@ -2084,6 +2084,7 @@ class TestIluvatarGPUManager:
     def test_setup_worker_torch_downcasts_float64_onto_accelerator(self):
         import torch
 
+        original_to = torch.Tensor.to
         IluvatarGPUManager._gpu_list_output = "GPU 0: BI-V150 (UUID: a)\n"
         IluvatarGPUManager.setup_worker_torch()
         tensor = torch.zeros(2, dtype=torch.float64)
@@ -2163,7 +2164,13 @@ class TestIluvatarGPUManager:
             )
             is None
         )
-        assert tensor.to(False).dtype == torch.bool
+        # Vendor wrappers such as torch_musa treat positional bool as a device index.
+        try:
+            expected_bool = original_to(tensor, False)
+        except RuntimeError:
+            expected_bool = None
+        if expected_bool is not None:
+            assert tensor.to(False).dtype == expected_bool.dtype == torch.bool
 
         import numpy as np
 
